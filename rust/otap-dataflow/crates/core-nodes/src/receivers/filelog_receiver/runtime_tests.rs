@@ -5526,6 +5526,104 @@ fn evicted_handle_rename_recreate_switches_and_keeps_old_active() {
     }
 }
 
+/// Scenario: an evicted reader's file disappears outside the include set, gets detached via closed-handle containment, and the same inode later returns under a new included path (`recovered.log`).
+/// Guarantees: `try_publish_rebinds` checks tracked and durable paths rather than skipping on the newly installed opener, updates `Batcher` metadata so subsequent records emit `log.file.path = recovered.log`, and persists `recovered.log` in the durable checkpoint.
+#[test]
+fn evicted_disappeared_inode_returning_under_new_name_rebinds_path_and_checkpoint() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"old-1\n");
+    fixture.multifile();
+    fixture.config["include"] = serde_json::json!([fixture.temp.path().join("*.log")]);
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
+    let meta = std::fs::metadata(&fixture.path).unwrap();
+    let loc = cp::Locator::PosixDevIno {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    let app_str = fixture.path.to_str().unwrap().to_owned();
+    let pipeline = Pipeline::start(&fixture, None);
+
+    let first = collect_rows(&pipeline, 1);
+    assert_eq!(first, vec![("old-1".to_owned(), app_str)]);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before evict");
+
+    pipeline.send_worker_command(super::runtime_worker::Command::EvictPath(
+        fixture.path.clone(),
+    ));
+    let _ = pipeline.files_snapshot();
+
+    // Move outside the include glob so discovery records closed-handle absence and detaches the reader.
+    let outside = fixture.temp.path().join("outside.tmp");
+    std::fs::rename(&fixture.path, &outside).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if pipeline.files_snapshot().0.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for closed-handle containment"
+        );
+        let _ = pipeline.discovery.recv_timeout(LIMIT);
+    }
+
+    // Return the same inode under a new included path and verify immediate and subsequent metadata.
+    let recovered = fixture.temp.path().join("recovered.log");
+    let recovered_str = recovered.to_str().unwrap().to_owned();
+    std::fs::rename(&outside, &recovered).unwrap();
+    append_file(&recovered, b"returned-1\n");
+
+    let second = collect_rows(&pipeline, 1);
+    assert_eq!(
+        second,
+        vec![("returned-1".to_owned(), recovered_str.clone())]
+    );
+
+    // Allow three more complete discovery passes before appending again to confirm the binding stays updated.
+    while pipeline.discovery.try_recv().is_ok() {}
+    let mut completed_passes = 0usize;
+    let mut saw_pass_start = false;
+    while completed_passes < 3 {
+        match pipeline
+            .discovery
+            .recv_timeout(LIMIT)
+            .expect("discovery event after return")
+        {
+            DiscoveryEvent::Pass => saw_pass_start = true,
+            DiscoveryEvent::PassFinished if saw_pass_start => {
+                completed_passes += 1;
+                saw_pass_start = false;
+            }
+            DiscoveryEvent::PassFinished | DiscoveryEvent::DeliveryPaused => {}
+        }
+    }
+    append_file(&recovered, b"returned-2\n");
+    let third = collect_rows(&pipeline, 1);
+    assert_eq!(
+        third,
+        vec![("returned-2".to_owned(), recovered_str.clone())]
+    );
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let rec = state
+        .get_by_locator(&loc)
+        .expect("reconnected active record");
+    assert_eq!(rec.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(rec.committed_offset, 28);
+    assert_eq!(
+        rec.advisory_path.stored_path_bytes(),
+        recovered_str.as_bytes()
+    );
+}
+
 /// Scenario: the symlinked parent directory of the configured literal file is retargeted after handle eviction.
 /// Guarantees: `Transition::Replaced` checks `Source::parent_unchanged` and stops fail-closed instead of parking in discovery.
 #[test]

@@ -3082,16 +3082,25 @@ impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F
                 continue;
             };
             let proposed = proposed.to_path_buf();
-            let unchanged_live = self
+            let advisory = cp::AdvisoryPath::from_unix_bytes(proposed.as_os_str().as_bytes())
+                .map_err(|_| "invalid rebind advisory path")?;
+            let opener_matches = self
                 .sources
                 .borrow()
                 .get(&key)
-                .is_some_and(|s| s.path.as_os_str() == proposed.as_os_str())
-                && state
-                    .reconcile
-                    .tracked(tracked_id)
-                    .is_some_and(|t| t.role == BindingRole::Live);
-            if unchanged_live {
+                .is_some_and(|s| s.path.as_os_str() == proposed.as_os_str());
+            let tracked_matches = state.reconcile.tracked(tracked_id).is_some_and(|t| {
+                t.role == BindingRole::Live
+                    && t.binding
+                        .as_deref()
+                        .is_some_and(|p| p.as_os_str() == proposed.as_os_str())
+            });
+            let durable_matches = self
+                .owner
+                .state()?
+                .get(&file_id)
+                .is_some_and(|record| record.advisory_path == advisory);
+            if opener_matches && tracked_matches && durable_matches {
                 continue;
             }
             let Ok(mut new_source) = lookup_literal(
@@ -3106,8 +3115,6 @@ impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F
                 continue;
             }
             new_source.fingerprint = Vec::new();
-            let advisory = cp::AdvisoryPath::from_unix_bytes(proposed.as_os_str().as_bytes())
-                .map_err(|_| "invalid rebind advisory path")?;
             let mut commit_error: Option<Failure> = None;
             let published = state
                 .reconcile
@@ -3121,6 +3128,9 @@ impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F
                             .state()?
                             .get(&file_id)
                             .ok_or("missing checkpoint for rebind")?;
+                        if record.advisory_path == advisory {
+                            return Ok(());
+                        }
                         let update = cp::UpdateMetadata {
                             file_id,
                             expected_prior_state: cp::LifecycleState::Active,
