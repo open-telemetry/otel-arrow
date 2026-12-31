@@ -18,6 +18,8 @@ use crate::{
     schema::consts,
 };
 
+/// Zero-allocation 128-bit multiset hashing for OTAP attribute batches.
+pub mod attr_hash;
 pub mod batching;
 
 #[cfg(test)]

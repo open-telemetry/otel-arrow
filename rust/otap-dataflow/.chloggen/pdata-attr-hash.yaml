@@ -1,0 +1,7 @@
+change_type: enhancement
+component: pdata
+note: Add reusable 128-bit attribute multiset and metric stream identity hashing helpers.
+issues: [2973, 3227]
+subtext: >-
+  Adds otap::attr_hash (AttrHasher, MetricIdentityHasher, mix_metric_identity,
+  and mix_series_hash) in otel-arrow-dfe-pdata.
