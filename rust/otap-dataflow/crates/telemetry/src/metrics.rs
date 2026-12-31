@@ -14,6 +14,7 @@ mod exphist;
 use crate::attributes::{AttributeSetHandler, MeasurementAttributeSet};
 use crate::descriptor::{
     Instrument, MeasurementAttributeDescriptor, MetricsDescriptor, MetricsField,
+    decode_measurement_bucket,
 };
 use crate::entity::{EntityAttributeSet, EntityRegistry};
 use crate::instrument::{DistributionValue, Mmsc};
@@ -327,23 +328,7 @@ impl MetricSetSnapshot {
     pub fn measurement_attributes(
         &self,
     ) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
-        let mut rem = self.bucket;
-        self.measurement_attributes
-            .iter()
-            .filter_map(move |descriptor| {
-                let radix = descriptor.variants.len();
-                debug_assert!(
-                    radix > 0,
-                    "measurement attribute descriptor must have at least one variant"
-                );
-                if radix == 0 {
-                    return None;
-                }
-
-                let value = descriptor.variants[rem % radix];
-                rem /= radix;
-                Some((descriptor.key, value))
-            })
+        decode_measurement_bucket(self.measurement_attributes, self.bucket)
     }
 
     /// Returns the value of a measurement attribute for this snapshot's bucket.
@@ -1653,7 +1638,7 @@ impl MetricSetRegistry {
 /// Decodes a dense mixed-radix `bucket` index into item attributes.
 ///
 /// Registration attributes are emitted first (fixed key/value pairs), followed by the
-/// measurement enum attributes. For the measurement axis the first declared attribute is
+/// rendered measurement attributes. For the measurement axis the first declared field is
 /// the low-order digit: `variant_index = (rem % radix); rem /= radix`.
 fn decode_bucket_item_attrs<'a>(
     measurement: &'a [MeasurementAttributeDescriptor],
@@ -1665,20 +1650,7 @@ fn decode_bucket_item_attrs<'a>(
     for (k, v) in registration_attrs {
         out.push((k.as_str(), v.as_str()));
     }
-    let mut rem = bucket;
-    for d in measurement {
-        debug_assert!(
-            !d.variants.is_empty(),
-            "measurement attribute descriptor must have at least one variant"
-        );
-        if d.variants.is_empty() {
-            continue;
-        }
-        let radix = d.variants.len();
-        let vidx = rem % radix;
-        rem /= radix;
-        out.push((d.key, d.variants[vidx]));
-    }
+    out.extend(decode_measurement_bucket(measurement, bucket));
 }
 
 #[cfg(test)]
@@ -1745,7 +1717,7 @@ mod tests {
     };
 
     static MOCK_MEASUREMENT_ATTRIBUTES: [MeasurementAttributeDescriptor; 1] =
-        [MeasurementAttributeDescriptor {
+        [MeasurementAttributeDescriptor::Enum {
             key: "outcome",
             variants: &["accepted", "rejected"],
         }];
@@ -1786,11 +1758,11 @@ mod tests {
     impl MeasurementAttributeSet for MockMeasurementAttributes {
         const CARDINALITY: usize = 4;
         const DESCRIPTORS: &'static [MeasurementAttributeDescriptor] = &[
-            MeasurementAttributeDescriptor {
+            MeasurementAttributeDescriptor::Enum {
                 key: "outcome",
                 variants: &["first", "second"],
             },
-            MeasurementAttributeDescriptor {
+            MeasurementAttributeDescriptor::Enum {
                 key: "reason",
                 variants: &["one", "two"],
             },

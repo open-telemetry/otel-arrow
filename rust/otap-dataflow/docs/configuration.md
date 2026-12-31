@@ -753,6 +753,8 @@ Useful adjacent docs:
 - [Processor behavior taxonomy](processors.md): processor behavior categories.
 - [Transport header policies](transport-headers.md): inbound header capture and
   outbound header propagation.
+- [TLS configuration and behavior](tls.md): shared TLS settings, certificate
+  reload, and Kubernetes volumes.
 - [TLS examples](../configs/README.md): `test-tls-only.yaml` and
   `test-mtls.yaml`.
 - [Proxy support](proxy-support.md): outbound proxy behavior.

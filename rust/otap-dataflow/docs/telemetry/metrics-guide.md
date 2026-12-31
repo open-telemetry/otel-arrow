@@ -257,7 +257,7 @@ metrics.
 
 | Metric | Node expectation |
 | --- | --- |
-| `receiver.received.messages` | Record one classified external message when receiver-local handling reaches its terminal local outcome. |
+| `receiver.received.messages` | Record one external message when receiver-local handling reaches its terminal local outcome, including refusals and failures before its signal is known. |
 | `receiver.received.payload.size` | Record the encoded application payload bytes observed at the receiver boundary. |
 | `receiver.processing.duration` | Measure one receiver-local message-processing or collection operation, ending before batching or downstream handoff. |
 | `receiver.pulled.attempts` | Record one accepted collection attempt when it reaches its terminal local outcome. |
@@ -265,6 +265,48 @@ metrics.
 | `exporter.attempted.duration` | Measure from attempt start through the terminal local or backend result, excluding Ack/Nack notification delivery. |
 | `exporter.attempted.payload.size` | Record the encoded application payload bytes produced or submitted by the attempt when available. |
 | `exporter.attempted.items` | Record the signal items handled by the attempt. |
+
+### Error types
+
+Every shared boundary instrument carries an optional `error.type` from one
+closed taxonomy (`ErrorType`), so one query grouped by `signal`, `outcome`, and
+`error.type` breaks down failures across all adopting nodes. `error.type` is
+absent on success and on failures or refusals that a node has not classified.
+This follows the OpenTelemetry
+[`error.type` attribute](https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/)
+and [recording errors](https://opentelemetry.io/docs/specs/semconv/general/recording-errors/)
+conventions: values are low-cardinality, and `_OTHER` is the fallback.
+
+Each category has a fixed outcome. `refused` means another party said no: the
+destination, the downstream pipeline, or an admission or validation policy.
+`failure` means the operation failed without such a decision, including
+problems local to the node.
+
+| `outcome` | `error.type` | Use for |
+| --- | --- | --- |
+| `refused` | `authentication` | Missing, unusable, or rejected credentials. |
+| `refused` | `authorization` | The authenticated caller is not permitted. |
+| `refused` | `resource_exhausted` | A rate, concurrency, memory, queue, or capacity limit refused the work. |
+| `refused` | `rejected` | The work was refused as invalid or unacceptable, such as a decoded request that fails validation or a size limit. |
+| `failure` | `encoding` | The node could not encode or convert data for output. |
+| `failure` | `decoding` | The node could not parse, deserialize, or decompress data. |
+| `failure` | `timeout` | The operation exceeded its deadline. |
+| `failure` | `unavailable` | The destination or a required dependency was temporarily unavailable. |
+| `failure` | `transport` | Connection, name resolution, or TLS transport failed. |
+| `failure` | `server_error` | The destination reported a server-side failure. |
+| `failure` | `configuration` | Node configuration does not allow the operation, such as an unsupported signal. |
+| `failure` | `io` | A local file, storage, or stream read or write failed. |
+| `failure` | `internal` | An unexpected node-local condition. |
+| `failure` | `_OTHER` | Anything else. |
+
+Map each node-specific failure reason to one category by who said no, not by
+the transport status alone. For example, an exporter that exceeds a URL length
+it built itself records `encoding`, not `rejected`. A receiver records a request
+it cannot parse, deserialize, or decompress as `decoding`, and one that decodes
+but fails validation as `rejected`. Each category should point to a distinct
+investigation or remediation; keep finer reasons in node-specific
+diagnostics. Retryability is a separate concern and is not
+encoded in `error.type`.
 
 ### Choose the boundary from the work being measured
 
@@ -326,9 +368,10 @@ source collection --> receiver.pulled ---+
 ```
 
 Both use `receiver.processing.duration`: one sample per local operation,
-without `signal` or `outcome` attributes. An operation may yield zero, one, or
-several signals; duration includes failures before signal classification.
-Node entity context is preserved.
+without `signal` or `outcome` attributes, and with `error.type` when the
+operation failed or was refused with a classified error type. An operation may
+yield zero, one, or several signals; duration includes failures before signal
+classification. Node entity context is preserved.
 
 > [!IMPORTANT]
 > An outcome reports whether the work owned by that metric completed.
@@ -348,9 +391,9 @@ Use `receiver.received` for independently classifiable external messages.
 
 | Metric | Kind | Unit | Attributes |
 | --- | --- | --- | --- |
-| `receiver.received.messages` | Counter | `{message}` | `signal`, `outcome` |
-| `receiver.received.payload.size` | Counter | `By` | `signal`, `outcome` |
-| `receiver.processing.duration` | Distribution | `s` | None |
+| `receiver.received.messages` | Counter | `{message}` | `signal` (conditional), `outcome`, `error.type` (conditional) |
+| `receiver.received.payload.size` | Counter | `By` | `signal` (conditional), `outcome`, `error.type` (conditional) |
+| `receiver.processing.duration` | Distribution | `s` | `error.type` (conditional) |
 
 Payload size counts encoded application bytes observed before decoding.
 
@@ -363,14 +406,17 @@ Payload size counts encoded application bytes observed before decoding.
 | `refused` | Validation, policy, admission, or capacity explicitly rejected the message. |
 
 For request protocols, classify by protocol semantics, not status-code class
-alone. Failures before signal classification contribute duration but no
-`receiver.received` counters; retain node-specific error diagnostics.
+alone. Refusals and failures before signal classification, such as admission,
+authentication, or undecodable requests, record `receiver.received` and
+duration without `signal`; classify them through
+`processing.unclassified_error` to add `error.type`. Per-receiver rejection
+metrics are therefore unnecessary.
 
 ##### Ingress population and timing
 
-Record one terminal outcome per classified external message, before downstream
-handoff. Measure the documented local processing boundary in seconds, excluding
-batch buildup and channel wait. With asynchronous batching, record success when
+Record one terminal outcome per external message, before downstream handoff.
+Measure the documented local processing boundary in seconds, excluding batch
+buildup and channel wait. With asynchronous batching, record success when
 the message enters the node-owned batch, not when it flushes. Later handoff
 failures remain node-specific diagnostics.
 
@@ -382,14 +428,14 @@ The shared `ReceiverMetrics` helper records completed observations:
 let completed = self.metrics.boundary.processing().run(|processing| {
     // Node-specific: classify, decode, validate, or otherwise process the request.
     processing.set_payload_size_with(|| request.encoded_len());
-    let decoded = self.decode(request)?;
+    let decoded = self
+        .decode(request)
+        .map_err(|error| processing.unclassified_error(ErrorType::Decoding, error))?;
     let signal = decoded.signal_type();
     match self.process(decoded) {
         Ok(value) => Ok((signal, value)), // success
-        Err(error) if error.is_refusal() => {
-            Err(processing.refused(signal, error)) // refused
-        }
-        Err(error) => Err(processing.failed(signal, error)), // failure
+        // The outcome follows the shared error type.
+        Err(error) => Err(processing.error(signal, error.error_type(), error)),
     }
 });
 
@@ -412,8 +458,8 @@ counts.
 
 | Metric | Kind | Unit | Attributes |
 | --- | --- | --- | --- |
-| `receiver.pulled.attempts` | Counter | `{attempt}` | `outcome` |
-| `receiver.processing.duration` | Distribution | `s` | None |
+| `receiver.pulled.attempts` | Counter | `{attempt}` | `outcome`, `error.type` (conditional) |
+| `receiver.processing.duration` | Distribution | `s` | `error.type` (conditional) |
 
 Reuse node entity context; do not add dynamic source labels or a required
 `signal` dimension, since attempts may fail before classification or yield
@@ -425,9 +471,12 @@ several signals.
 | --- | --- |
 | `success` | Source work and required preparation completed, including valid empty or policy-permitted partial results. |
 | `failure` | Accepted work did not complete: source/preparation error, worker loss, timeout, or cancellation. |
-| `refused` | Not emitted: pre-acceptance rejection is outside the attempt population. |
+| `refused` | The source refused accepted work, for example with an `authorization` error type. Pre-acceptance rejection is outside the attempt population. |
 
-Keep timeout/cancellation reasons and skips in source diagnostics.
+Classify terminal errors with `attempt.fail(error_type)` or
+`cancellation.cancel_with(error_type)`; a dropped attempt or plain `cancel()`
+records `failure` without `error.type`. Keep skips and finer reasons in source
+diagnostics.
 
 ##### Collection population and timing
 
@@ -441,9 +490,9 @@ accept bounded slot --> dispatch/read/query --> validate/convert/encode
 
 Acceptance reserves a bounded slot before attempt-owned setup or source work.
 Record exactly one terminal outcome, including during controlled drain:
-over the lifecycle, `accepted = success + failure + in_flight`, not necessarily
-within one reporting interval. Pre-acceptance waits, skips, and worker-start
-errors are outside this population.
+over the lifecycle, `accepted = success + failure + refused + in_flight`, not
+necessarily within one reporting interval. Pre-acceptance waits, skips, and
+worker-start errors are outside this population.
 
 Measure with a monotonic clock, ending at local readiness or the
 failure/timeout/cancellation decision. Exclude scheduling delay, batching,
@@ -520,15 +569,12 @@ let completed = self
         attempt.set_item_count_with(|| data.num_items() as u64);
         let encoded = self
             .encode(data.payload_ref())
-            .map_err(|error| attempt.failed(error))?;
+            .map_err(|error| attempt.error(ErrorType::Encoding, error))?;
         attempt.set_payload_size_with(|| encoded.len());
-        match self.submit(encoded).await {
-            Ok(response) => Ok(response), // success
-            Err(error) if error.is_refusal() => {
-                Err(attempt.refused(error)) // refused
-            }
-            Err(error) => Err(attempt.failed(error)), // failure
-        }
+        self.submit(encoded)
+            .await
+            // The outcome follows the shared error type.
+            .map_err(|error| attempt.error(error.error_type(), error))
     })
     .await;
 
@@ -547,9 +593,10 @@ match result {
 }
 ```
 
-Record payload size when encoded bytes are available. Use `attempt.failed` for
-ordinary failures and `attempt.refused` for explicit validation, policy,
-admission, or capacity rejection.
+Record payload size when encoded bytes are available. Classify errors with
+`attempt.error(error_type, error)` so the outcome follows the shared
+[error type](#error-types). `attempt.failed` and `attempt.refused` remain for
+nodes that have not mapped their errors yet and record no `error.type`.
 
 `exporter.attempted.messages` counts node-local delivery attempts,
 including attempts that fail before a backend call. Each physical retry starts

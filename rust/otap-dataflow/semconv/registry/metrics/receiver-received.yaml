@@ -1,16 +1,20 @@
 file_format: definition/2
 metrics:
 - name: receiver.received.messages
-  brief: Number of classified external messages whose receiver-local handling terminated.
+  brief: Number of external messages whose receiver-local handling terminated.
   instrument: counter
   unit: '{message}'
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: error.type
+    requirement_level:
+      conditionally_required: If the operation failed or was refused and the node classified the error.
   - ref: outcome
     requirement_level: recommended
   - ref: signal
-    requirement_level: recommended
+    requirement_level:
+      conditionally_required: If the receiver identified the signal.
   entity_associations:
   - otap.engine
   annotations:
@@ -32,10 +36,14 @@ metrics:
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: error.type
+    requirement_level:
+      conditionally_required: If the operation failed or was refused and the node classified the error.
   - ref: outcome
     requirement_level: recommended
   - ref: signal
-    requirement_level: recommended
+    requirement_level:
+      conditionally_required: If the receiver identified the signal.
   entity_associations:
   - otap.engine
   annotations:

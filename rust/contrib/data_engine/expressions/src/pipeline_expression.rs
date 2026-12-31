@@ -92,6 +92,22 @@ impl PipelineExpression {
         }
     }
 
+    pub(crate) fn validate(&self) -> Result<(), Vec<ExpressionError>> {
+        let mut errors = Vec::new();
+
+        for e in &self.expressions {
+            if let Err(e) = e.validate() {
+                errors.push(e);
+            }
+        }
+
+        if !errors.is_empty() {
+            Err(errors)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn optimize(&mut self) -> Result<(), Vec<ExpressionError>> {
         let mut errors = Vec::new();
         {
@@ -157,7 +173,12 @@ impl PipelineExpression {
                 }
             }
         }
-        Ok(())
+
+        if !errors.is_empty() {
+            Err(errors)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -376,6 +397,7 @@ impl PipelineExpressionBuilder {
 
     pub fn build(self) -> Result<PipelineExpression, Vec<ExpressionError>> {
         let mut p = self.pipeline;
+        p.validate()?;
         p.optimize()?;
         Ok(p)
     }
