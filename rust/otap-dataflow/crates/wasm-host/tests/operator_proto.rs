@@ -199,6 +199,11 @@ fn read_int_and_start(records: &OtapArrowRecords) -> (Vec<i64>, Vec<i64>) {
     (starts, ints)
 }
 
+/// Scenario: Cumulative monotonic `Sum` batches pass through `WasmNumberPointStage::execute`
+/// across seed, steady-state, counter reset, post-reset, and preset-`start_time` passthrough
+/// phases for all three `ValueApplyMode` variants.
+/// Guarantees: Direct WASM subtraction, native indexed subtraction, and Arrow kernel subtraction
+/// produce identical outputs, track filtered row counts, and skip WASM on passthrough batches.
 #[test]
 fn metric_start_time_direct_and_native_subtract_match_across_modes() {
     let seed = build_sum_batch(2, 5, 100, 1_000, 0);
@@ -295,6 +300,10 @@ fn metric_start_time_direct_and_native_subtract_match_across_modes() {
     }
 }
 
+/// Scenario: A mixed double-valued Gauge + cumulative monotonic Sum batch is processed via
+/// in-place selection masks (`WasmNumberPointStage`) and via `split_and_apply_conditional`.
+/// Guarantees: In-place masks keep the Gauge row before the adjusted Sum row in original order,
+/// while conditional split produces the same two adjusted/untouched values.
 #[test]
 fn metric_start_time_handles_double_values_and_mixed_batch_order() {
     let gauge_dp = NumberDataPoint::build()
@@ -389,6 +398,10 @@ fn metric_start_time_handles_double_values_and_mixed_batch_order() {
     assert!((vals[1] - 42.5).abs() < f64::EPSILON);
 }
 
+/// Scenario: A 1,000-point Sum batch runs under a 16 KiB canonical lift budget both unchunked
+/// and chunked into 200-row calls, and a 1-second GC batch runs both unchunked and in 1-row chunks.
+/// Guarantees: Unchunked calls fail on the first call with hostcall-fuel exhaustion and poison the
+/// stage, 200-row chunking matches single-call results, and GC eviction is chunk-independent.
 #[test]
 fn metric_start_time_chunking_matches_single_call_under_16k_budget() {
     let seed = build_sum_batch(10, 100, 1_000, 500, 0);
@@ -529,6 +542,12 @@ fn read_log_bodies(records: &OtapArrowRecords) -> Vec<String> {
         .collect()
 }
 
+/// Scenario: `WasmStringEditStage` is initialized with `allow_log_value_access = false` and
+/// `true`, then fed clean logs, logs with Luhn-valid/invalid card numbers, UTF-8 prefixes, and
+/// `tok_` secrets in bodies/attributes, and finally a fail-closed sentinel batch followed by a valid batch.
+/// Guarantees: The node gate rejects disabled initialization, clean batches bypass WASM, matching
+/// secrets are redacted atomically without breaking UTF-8, and fail-closed errors drop only the
+/// bad batch without poisoning the stage.
 #[test]
 fn log_redact_operator_enforces_gate_redacts_and_fails_closed() {
     let patterns = vec![

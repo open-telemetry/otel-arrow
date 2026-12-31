@@ -1034,6 +1034,10 @@ mod tests {
         otlp_to_otap(&OtlpProtoMessage::Metrics(md))
     }
 
+    /// Scenario: Two datapoints for the same series carry identical attributes in opposite order,
+    /// followed by projecting with a mismatched `dp_mask` length.
+    /// Guarantees: `project_number_points_with_masks` computes order-independent 128-bit series
+    /// hashes, omits unrequested fields, and returns an error on mask length mismatch.
     #[test]
     fn project_series_hash_is_attribute_order_independent_and_validates_masks() {
         let mut records = make_two_dp_batch();
@@ -1065,6 +1069,10 @@ mod tests {
         );
     }
 
+    /// Scenario: A two-point batch drops row 0 while updating `start_time_unix_nano` and `int_value`
+    /// on row 1.
+    /// Guarantees: `mutate_number_points` updates the kept row in place and cascades removal of
+    /// dropped row 0's child `NumberDpAttrs`.
     #[test]
     fn mutate_updates_in_place_and_cascades_drops_to_child_attrs() {
         let mut records = make_two_dp_batch();
@@ -1108,6 +1116,9 @@ mod tests {
         assert_eq!(attrs_rb.num_rows(), 2);
     }
 
+    /// Scenario: A mutation drops every row in a `NumberDataPoints` batch.
+    /// Guarantees: `mutate_number_points` removes `NumberDataPoints`, `NumberDpAttrs`,
+    /// `UnivariateMetrics`, and `ResourceAttrs`.
     #[test]
     fn mutate_dropping_all_points_prunes_empty_metrics_and_children() {
         let records = make_two_dp_batch();
