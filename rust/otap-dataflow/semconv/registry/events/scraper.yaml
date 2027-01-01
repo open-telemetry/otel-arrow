@@ -361,6 +361,8 @@ events:
     requirement_level: recommended
   - ref: error
     requirement_level: recommended
+  - ref: phase
+    requirement_level: recommended
   - ref: source_id
     requirement_level: required
   entity_associations:

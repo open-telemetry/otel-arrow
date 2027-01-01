@@ -408,8 +408,8 @@ infer OTLP fields from matching column names. Richer mapping is future work.
 
 ### SQL Validation
 
-Oracle, PostgreSQL, and SQL Server use one `SourceQuery` contract. There is no
-strict/relaxed flag or legacy execution fallback. `query.statement` describes
+Oracle, PostgreSQL, SQL Server, and MySQL use one `SourceQuery` contract. There
+is no strict/relaxed flag or legacy execution fallback. `query.statement` describes
 the data to collect and, for incremental modes, keeps the explicit checkpoint
 predicate and final ascending `ORDER BY`. The receiver binds the saved cursor
 (or configured initial value), adds a fetch bound where appropriate, and
@@ -523,12 +523,18 @@ limits do not bound database CPU or I/O for a join, sort, or aggregation.
 
 ### Checkpoint compatibility
 
-Existing supported queries and configurations continue to work without
-rewriting SQL, resetting cursors, or moving checkpoint directories. The same
+Existing Oracle, PostgreSQL, and SQL Server queries and configurations continue
+to work without rewriting SQL, resetting cursors, or moving checkpoint directories. The same
 dialect-specific identity algorithms are retained: SQL Server's v1 token
 canonicalization, Oracle's trimmed authored SQL and original mode-specific
 fields, and PostgreSQL's v5 raw-SQL identity. Generated parameter spellings
 and successor probes do not enter the fingerprint.
+
+MySQL uses a `mysql_query_v2` fingerprint and does not preserve checkpoint
+compatibility with earlier local MySQL implementations. Its shared-query
+adoption intentionally drops the separate paging-completeness proof; see the
+[MySQL receiver contract](../contrib-nodes/src/receivers/mysql_receiver/README.md)
+for supported shapes and operator responsibilities.
 
 Changing the query, watermark, or source identity still requires the existing
 compatibility review. A new filter or join can define a different stream;
@@ -631,7 +637,7 @@ support does not by itself implement database login.
 
 | Method / type | Responsibility |
 | --- | --- |
-| `DriverAdapter::system` | Return the stable Oracle, SQL Server, or PostgreSQL identity without introducing driver dependencies into the shared crate. |
+| `DriverAdapter::system` | Return the stable Oracle, SQL Server, PostgreSQL, or MySQL identity without introducing driver dependencies into the shared crate. |
 | `begin_operation` | Reset operation cancellation state and return a cancellation handle before native work begins. |
 | `validate_query` | Validate the explicit keyset and read-only query, discover native result metadata, and prepare typed cursor bindings before polling. |
 | `execute` | Execute the validated query with bound cursor parameters and return a bounded `QueryPage` strictly after the committed cursor. Notify the accounting-only failure callback before awaiting error cleanup. |

@@ -51,7 +51,9 @@ pub struct PollingConfig {
     pub timeout: Duration,
     /// Hard row limit for one fetched page, including in a catch-up cycle.
     pub max_rows_per_poll: usize,
-    /// Target number of rows fetched per native driver round trip.
+    /// Receiver-specific row chunk size: native fetch size where supported, or
+    /// cooperative decode/yield size for streaming drivers such as MySQL and SQL Server.
+    /// This does not change packet sizes or split a query into independent SELECTs.
     pub fetch_size_rows: usize,
     /// Byte ceiling applied separately to normalized rows and serialized OTLP.
     pub max_batch_bytes: u64,
