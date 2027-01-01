@@ -2521,6 +2521,29 @@ events:
         - crates/core-nodes/src/exporters/otlp_grpc_exporter/mod.rs
         availability:
         - feature = "otlp"
+- name: otlp.exporter.grpc.zero_partial_rejected
+  brief: The otlp.exporter.grpc.zero_partial_rejected internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: details
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.exporter.otlp_grpc
+        severity_levels:
+        - debug
+        sources:
+        - crates/core-nodes/src/exporters/otlp_grpc_exporter/mod.rs
+        availability:
+        - feature = "otlp"
 - name: otlp.exporter.http.auth.invalid
   brief: Emitted by OTAP Dataflow as `otlp.exporter.http.auth.invalid`.
   stability: development
