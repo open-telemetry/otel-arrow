@@ -12,11 +12,16 @@
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_pdata::OtlpProtoBytes;
 use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
+use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value;
 use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::ResourceLogs;
 use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{metric, number_data_point};
 use otel_arrow_dfe_telemetry::attributes::{
     AttributeEnum, AttributeSetHandler, MeasurementAttributeSet,
 };
+use otel_arrow_dfe_telemetry::common_attributes::{
+    ErrorType, OptionalSignalStatusAttributes, OutcomeStatus,
+};
+use otel_arrow_dfe_telemetry::descriptor::MeasurementAttributeDescriptor;
 use otel_arrow_dfe_telemetry::instrument::Counter;
 use otel_arrow_dfe_telemetry::metrics::otlp::MetricsOtlpEncoder;
 use otel_arrow_dfe_telemetry::metrics::{
@@ -76,6 +81,16 @@ pub struct TestScopeAttributes {
 )]
 #[derive(Debug, Default, Clone)]
 pub struct MeasurementMetrics {
+    #[metric(unit = "{items}")]
+    pub items: Counter<u64>,
+}
+
+#[metric_set(
+    name = "test.status",
+    measurement_attributes = OptionalSignalStatusAttributes
+)]
+#[derive(Debug, Default, Clone)]
+pub struct StatusMetrics {
     #[metric(unit = "{items}")]
     pub items: Counter<u64>,
 }
@@ -257,10 +272,20 @@ fn measurement_attribute_set_descriptors_and_bucketing() {
     assert_eq!(ImplicitMeasurementAttributes::CARDINALITY, 6);
     let descriptors = ImplicitMeasurementAttributes::DESCRIPTORS;
     assert_eq!(descriptors.len(), 2);
-    assert_eq!(descriptors[0].key, "signal");
-    assert_eq!(descriptors[0].variants, &["traces", "metrics", "logs"]);
-    assert_eq!(descriptors[1].key, "outcome");
-    assert_eq!(descriptors[1].variants, &["dropped", "expired"]);
+    assert!(matches!(
+        descriptors[0],
+        MeasurementAttributeDescriptor::Enum {
+            key: "signal",
+            variants: &["traces", "metrics", "logs"],
+        }
+    ));
+    assert!(matches!(
+        descriptors[1],
+        MeasurementAttributeDescriptor::Enum {
+            key: "outcome",
+            variants: &["dropped", "expired"],
+        }
+    ));
 
     // First declared field (signal) is the low-order digit; radix 3 then 2.
     let idx = |signal, outcome| ImplicitMeasurementAttributes { signal, outcome }.bucket_index();
@@ -410,12 +435,106 @@ fn measurement_metric_set_its_export_preserves_bucket_points() {
 
     let batch = registry.drain_metric_export_batch();
     assert_eq!(batch.metric_sets.len(), 2);
+    let mut points = encode_single_sum_points(&batch);
+    points.sort_by_key(|(_, value)| *value);
+    assert_eq!(
+        points,
+        vec![
+            (attrs(&[("signal", "logs"), ("outcome", "dropped")]), 7),
+            (attrs(&[("signal", "metrics"), ("outcome", "expired")]), 80),
+        ]
+    );
+}
+
+/// Scenario: a measurement set with an optional signal and a flattened
+/// outcome/error-type group is exported through the reporter, registry, and
+/// OTLP encoder.
+/// Guarantees: `outcome` and `error.type` are separate OTLP attributes, success
+/// and unclassified outcomes omit `error.type`, and an absent signal omits the
+/// `signal` attribute entirely.
+#[test]
+fn grouped_and_optional_attributes_export_as_separate_otlp_attributes() {
+    let registry = TelemetryRegistryHandle::new();
+    let (rx, mut reporter) = MetricsReporter::create_new_and_receiver(64);
+    let mut metrics = registry.register_metric_set_with_measurement_attributes::<StatusMetrics>(
+        TestScopeAttributes {
+            scope: "status".to_string(),
+        },
+    );
+
+    for (signal, status, count) in [
+        (Some(SignalType::Logs), OutcomeStatus::Success, 1),
+        (
+            Some(SignalType::Logs),
+            OutcomeStatus::from(ErrorType::Timeout),
+            2,
+        ),
+        (
+            Some(SignalType::Traces),
+            OutcomeStatus::UnclassifiedFailure,
+            3,
+        ),
+        (None, OutcomeStatus::from(ErrorType::Authentication), 4),
+    ] {
+        metrics
+            .with(OptionalSignalStatusAttributes { signal, status })
+            .items
+            .add(count);
+    }
+    reporter.report_measurement(&mut metrics).unwrap();
+    while let Ok(snapshot) = rx.try_recv() {
+        registry.accumulate_metric_set_snapshot(
+            snapshot.key(),
+            snapshot.bucket(),
+            snapshot.get_metrics(),
+        );
+    }
+
+    let batch = registry.drain_metric_export_batch();
+    let mut points = encode_single_sum_points(&batch);
+    points.sort_by_key(|(_, value)| *value);
+    assert_eq!(
+        points,
+        vec![
+            (attrs(&[("signal", "logs"), ("outcome", "success")]), 1),
+            (
+                attrs(&[
+                    ("signal", "logs"),
+                    ("outcome", "failure"),
+                    ("error.type", "timeout"),
+                ]),
+                2,
+            ),
+            (attrs(&[("signal", "traces"), ("outcome", "failure")]), 3),
+            (
+                attrs(&[("outcome", "refused"), ("error.type", "authentication")]),
+                4,
+            ),
+        ]
+    );
+}
+
+fn attrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+/// Encodes an export batch with one counter stream and returns its datapoints
+/// as string attributes and integer values.
+fn encode_single_sum_points(
+    batch: &otel_arrow_dfe_telemetry::metrics::MetricExportBatch,
+) -> Vec<(Vec<(String, String)>, i64)> {
     let encoder = MetricsOtlpEncoder::new(&ResourceLogs::default().encode_to_vec());
-    let encoded = encoder.encode(&batch).unwrap().expect("non-empty metrics");
+    let encoded = encoder
+        .encode(batch)
+        .expect("metrics encode")
+        .expect("non-empty metrics");
     let OtlpProtoBytes::ExportMetricsRequest(bytes) = encoded else {
         panic!("expected an OTLP metrics request");
     };
-    let request = ExportMetricsServiceRequest::decode(bytes).unwrap();
+    let request = ExportMetricsServiceRequest::decode(bytes).expect("valid OTLP request");
     let [resource] = request.resource_metrics.as_slice() else {
         panic!("expected one resource metrics message");
     };
@@ -428,25 +547,22 @@ fn measurement_metric_set_its_export_preserves_bucket_points() {
     let Some(metric::Data::Sum(sum)) = metric.data.as_ref() else {
         panic!("measurement counter must be an OTLP sum");
     };
-
-    let mut points = sum
-        .data_points
+    sum.data_points
         .iter()
         .map(|point| {
             let attributes = point
                 .attributes
                 .iter()
                 .map(|attribute| {
-                    let value = attribute
+                    let value = match attribute
                         .value
                         .as_ref()
                         .and_then(|value| value.value.as_ref())
-                        .map(|value| match value {
-                            otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value::Value::StringValue(value) => value.as_str(),
-                            _ => panic!("expected string datapoint attribute"),
-                        })
-                        .expect("datapoint attribute value");
-                    (attribute.key.as_str(), value)
+                    {
+                        Some(any_value::Value::StringValue(value)) => value.clone(),
+                        _ => panic!("expected string datapoint attribute"),
+                    };
+                    (attribute.key.clone(), value)
                 })
                 .collect::<Vec<_>>();
             let Some(number_data_point::Value::AsInt(value)) = point.value else {
@@ -454,15 +570,7 @@ fn measurement_metric_set_its_export_preserves_bucket_points() {
             };
             (attributes, value)
         })
-        .collect::<Vec<_>>();
-    points.sort_by_key(|(_, value)| *value);
-    assert_eq!(
-        points,
-        vec![
-            (vec![("signal", "logs"), ("outcome", "dropped")], 7),
-            (vec![("signal", "metrics"), ("outcome", "expired")], 80),
-        ]
-    );
+        .collect()
 }
 
 /// Scenario: a measurement bucket is reported while its reporting channel is full.

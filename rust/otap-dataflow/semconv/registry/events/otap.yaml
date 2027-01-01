@@ -531,6 +531,28 @@ events:
         sources:
         - crates/otap/src/grpc/proxy.rs
         availability: []
+- name: otap_grpc_exporter.proxy.tls.identity_update_rejected
+  brief: Emitted by OTAP Dataflow as `otap_grpc_exporter.proxy.tls.identity_update_rejected`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-otap
+        severity_levels:
+        - warn
+        sources:
+        - crates/otap/src/grpc/proxy.rs
+        availability: []
 - name: otap_grpc_exporter.proxy.tls.native_cert.add_error
   brief: The otap_grpc_exporter.proxy.tls.native_cert.add_error internal telemetry event occurred.
   stability: development
@@ -1139,6 +1161,28 @@ events:
         sources:
         - crates/otap/src/tls_utils.rs
         availability: []
+- name: tls.client_identity.validation_failed
+  brief: Emitted by OTAP Dataflow as `tls.client_identity.validation_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-otap
+        severity_levels:
+        - warn
+        sources:
+        - crates/otap/src/tls_utils.rs
+        availability: []
 - name: tls.client_key_file.read_error
   brief: The tls.client_key_file.read_error internal telemetry event occurred.
   stability: development
@@ -1445,6 +1489,28 @@ events:
   brief: The tls.handshake.timeout internal telemetry event occurred.
   stability: development
   requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-otap
+        severity_levels:
+        - warn
+        sources:
+        - crates/otap/src/tls_utils.rs
+        availability: []
+- name: tls.identity.strict_validation_failed
+  brief: Emitted by OTAP Dataflow as `tls.identity.strict_validation_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
   entity_associations:
   - otap.engine
   annotations:

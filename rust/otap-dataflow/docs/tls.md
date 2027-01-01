@@ -44,6 +44,50 @@ restart the process or reconfigure the pipeline that contains the component.
 The Kafka, MySQL, PostgreSQL, SQL Server, and Windows Event Forwarding
 components have their own `tls` settings. This page does not apply to them.
 
+## Architecture
+
+All servers use the same TLS code, so their settings and reload work the same
+way. The one exception is `handshake_timeout`, described in
+[Server Settings](#server-settings).
+
+Clients share the settings but not all of the code. The OTLP/gRPC, OTAP, and
+ClickHouse exporters share one certificate loader. Each other client has its
+own, which is why clients support different options.
+
+A server uses its files during the handshake, before it reads any telemetry:
+
+```text
+Client connects
+      |
+      v
+Handshake
+  1. Server presents its certificate      <- cert_file, key_file
+  2. Server verifies the client (mTLS)    <- client_ca_file
+      |
+      v
+Receiver reads telemetry
+```
+
+Certificates are kept in memory. A reload has three steps:
+
+1. **Detect** that a file changed.
+2. **Load** the new files and check them, while connections continue to use the
+   certificates in memory.
+3. **Swap** the new certificates in. If step 2 fails, nothing is swapped.
+
+Handshakes never wait for files to load. What starts a reload depends on the
+file:
+
+- **Server certificate and key:** a new connection.
+- **Client CA on a server:** a background thread.
+- **OTLP/gRPC exporter files:** a timer. After the swap, the exporter opens new
+  connections. Requests already in progress finish on the old ones.
+
+For implementation details, see the comments in
+[tls_utils.rs](../crates/otap/src/tls_utils.rs) (servers and shared loading) and
+[client_tls_reload.rs](../crates/otap/src/client_tls_reload.rs) (OTLP/gRPC
+exporter reload).
+
 ## Common Settings
 
 Servers and clients both use these fields for their own certificate. A client
@@ -54,12 +98,14 @@ needs one only for mTLS.
 | `cert_file` | Path to the PEM certificate, followed by any intermediate certificates. |
 | `key_file` | Path to the PEM private key. |
 | `cert_pem`, `key_pem` | The same values as inline text. Never reloaded. |
+| `strict_identity_validation` | Check this certificate before using it. Default `false`. See [Strict Identity Validation](#strict-identity-validation). |
 
 - Set both the certificate and the key, either as files or inline. If you set
   both forms, the files are used.
 - Files read through the shared TLS file loader can be at most 4 MiB. The Admin
   API client, including `dfctl`, does not enforce this limit.
-- The TLS version and cipher suites cannot be configured.
+- TLS 1.2 and 1.3 are supported. The version and cipher suites cannot be
+  configured.
 - **Unknown fields inside `tls` are ignored without an error.** Check the
   spelling of field names.
 
@@ -96,6 +142,10 @@ tls:
   accepted.
 - If a client sends a list of supported protocols (ALPN), the list must include
   `h2` (HTTP/2). Otherwise the server rejects the connection.
+- Certificate revocation lists (CRLs) are not checked. To stop accepting a
+  client certificate before it expires, stop trusting the CA that issued it.
+- Each OTLP/gRPC or OTAP receiver instance handles up to 64 handshakes at the
+  same time. More connections wait until one finishes.
 
 ## Client Settings
 
@@ -105,7 +155,7 @@ tls:
 | --- | --- | --- |
 | `ca_file` | none | Path to the PEM CA certificates used to verify the server. |
 | `ca_pem` | none | The same value as inline text. If you set both, both are trusted. |
-| `include_system_ca_certs_pool` | `true` | Also trust the CAs that the operating system trusts. |
+| `include_system_ca_certs_pool` | `true` | Also trust the CAs that the operating system trusts. If `false`, set `ca_file` or `ca_pem`. |
 | `server_name_override` | endpoint host | Name that the server certificate must contain. |
 | `insecure` | `false` | Do not use TLS. An `http://` endpoint already does this. |
 | `insecure_skip_verify` | `false` | Use TLS without verifying the server certificate. Use only for testing. |
@@ -148,6 +198,61 @@ does not connect.
 
 <!-- markdownlint-enable MD013 -->
 
+## Strict Identity Validation
+
+Set `strict_identity_validation: true` to check a component's own certificate,
+the first one in `cert_file` or `cert_pem`, before it is used. The check runs
+at startup and on each reload.
+
+```yaml
+tls:
+  cert_file: /etc/otel/tls/tls.crt
+  key_file: /etc/otel/tls/tls.key
+  strict_identity_validation: true
+```
+
+With the option on, the certificate is rejected if:
+
+- it is not yet valid, or has expired.
+- it uses X.509 version 1 or 2.
+- its key usage does not allow digital signatures.
+- its extended key usage does not allow server authentication (for servers) or
+  client authentication (for clients).
+- the private key does not match it, or the match cannot be confirmed.
+- for clients, the key file or `key_pem` contains more than one private key.
+
+A certificate without key usage or extended key usage is accepted.
+
+When the certificate is rejected:
+
+- At startup, the component does not start.
+- On reload, the new files are not used, and the current certificate stays in
+  use.
+
+With the option off (the default), a certificate with the date, X.509 version,
+or usage problems above is still used, and the
+`tls.identity.strict_validation_failed` event is logged. A private key that
+does not match is handled as before: servers handle it as described in
+[Server certificate and key](#server-certificate-and-key), and the exporters
+reject it.
+
+The HTTPS proxy, the OAuth2 client auth extension, and the OpAMP controller
+extension did not check their certificate before this option existed. With the
+option off, they continue without rejecting it, and log the
+`tls.client_identity.validation_failed` event for each certificate and key pair
+that fails these checks, including a key that does not match. Each pair is
+logged once while it is among the 256 most recently used pairs in the process.
+The TLS library can still reject a key that does not match when the client or
+proxy connection is set up.
+
+The option does not change how the other side's certificate is verified. A
+certificate that expires while in use is not removed. Replace certificates
+before they expire.
+
+All servers and clients in the [Components](#components) table support this
+option, except the Admin API client and `dfctl`. The Admin API client fails
+with an error if the option is `true`. `dfctl` has no flag for it.
+
 ## Reload on Servers
 
 A server reloads changed TLS files without a restart. A successful reload
@@ -165,7 +270,9 @@ fails, the server keeps using the previous TLS material.
 <!-- markdownlint-enable MD013 -->
 
 Set `reload_interval` to `1s` or more. Smaller values can cause constant
-checking. `null` means `5m`; it does not turn reload off.
+checking. `null` means `5m`; it does not turn reload off. For certificates that
+are replaced often, use an interval shorter than the time between the new
+certificate being written and the old one expiring.
 
 There is no independent watcher for changes to the operating system's CA list.
 When `client_ca_file` is configured with
@@ -179,7 +286,8 @@ changes to the system CA list.
   full handshakes use the new one once the reload succeeds. Replace
   certificates before they expire.
 - At startup, the server logs a warning if `cert_file` and `key_file` do not
-  match, but starts anyway. Handshakes using that pair may fail.
+  match, but starts anyway. Handshakes using that pair may fail. With
+  `strict_identity_validation: true`, the server does not start.
 - During reload, the server rejects a mismatched pair and keeps using the
   previous pair. Replace both files in one step, as Kubernetes does.
 - The log events are `tls.cert_reloaded` and `tls.cert_reload_failed`.
@@ -261,3 +369,47 @@ When you mount TLS files:
 - Do not use `subPath`. Kubernetes does not update `subPath` mounts.
 - Expect a delay. Kubernetes first has to update the volume, and then the
   component has to check it.
+
+## Troubleshooting
+
+Failed handshakes are logged as follows:
+
+| Receiver | Log event |
+| --- | --- |
+| OTLP/gRPC, OTAP | `tls.handshake.failed`, `tls.handshake.timeout` |
+| Syslog/CEF | `syslog_cef_receiver.tls.handshake.failed` |
+| OTLP/HTTP | Not logged |
+
+Check that a certificate was issued by the expected CA. If there are
+intermediate certificates, add `-untrusted intermediates.crt`:
+
+```bash
+openssl verify -CAfile ca.crt tls.crt
+```
+
+Check the dates, host names, and allowed uses of a certificate:
+
+```bash
+openssl x509 -in tls.crt -noout -dates \
+  -ext subjectAltName,keyUsage,extendedKeyUsage
+```
+
+Check that a certificate and key match. Both commands must print the same public
+key:
+
+```bash
+openssl x509 -in tls.crt -noout -pubkey
+openssl pkey -in tls.key -pubout
+```
+
+Test a connection to a receiver. For mTLS, also add `-cert client.crt` and
+`-key client.key`:
+
+```bash
+openssl s_client -connect localhost:4317 -servername localhost \
+  -CAfile ca.crt -alpn h2
+```
+
+`Verify return code: 0 (ok)` means that the server certificate is trusted. With
+TLS 1.3, the server can still reject the client certificate after this line, so
+also check the receiver log.

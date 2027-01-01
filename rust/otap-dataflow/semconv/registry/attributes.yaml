@@ -617,17 +617,21 @@ attributes:
 - key: error.type
   type:
     members:
+    - id: _other
+      value: _OTHER
+      brief: The failure does not match any other category.
+      stability: development
     - id: account_routing
       value: account_routing
       brief: The configured account group could not be resolved.
       stability: development
     - id: authentication
       value: authentication
-      brief: Authentication credentials were absent, unusable, or rejected.
+      brief: Credentials were missing, unusable, or rejected.
       stability: development
     - id: authorization
       value: authorization
-      brief: The destination denied the authenticated principal.
+      brief: The authenticated caller was not permitted to perform the operation.
       stability: development
     - id: authorization_unavailable
       value: authorization_unavailable
@@ -649,6 +653,10 @@ attributes:
       value: concurrency_limit
       brief: No configured admission or concurrency capacity is available.
       stability: development
+    - id: configuration
+      value: configuration
+      brief: Node configuration does not allow the operation to proceed.
+      stability: development
     - id: context
       value: context
       brief: The pdata context did not meet the exporter's context requirements.
@@ -665,9 +673,13 @@ attributes:
       value: corrupt_journal
       brief: Corrupt journal.
       stability: development
+    - id: decoding
+      value: decoding
+      brief: This node could not parse, deserialize, or decompress data.
+      stability: development
     - id: encoding
       value: encoding
-      brief: An OTAP Arrow payload could not be encoded as OTLP protobuf.
+      brief: This node could not encode or convert data for output.
       stability: development
     - id: formatting
       value: formatting
@@ -694,6 +706,7 @@ attributes:
       stability: development
     - id: internal
       value: internal
+      brief: An unexpected node-local condition failed the operation.
       stability: development
     - id: invalid_attribute_type
       value: invalid_attribute_type
@@ -706,6 +719,10 @@ attributes:
     - id: invalid_topic
       value: invalid_topic
       brief: A dynamic topic supplied by a transport header was invalid.
+      stability: development
+    - id: io
+      value: io
+      brief: A local file, storage, or stream read or write failed.
       stability: development
     - id: io_failure
       value: io_failure
@@ -795,7 +812,11 @@ attributes:
       stability: development
     - id: rejected
       value: rejected
-      brief: The destination permanently rejected the batch.
+      brief: The operation was refused as invalid or unacceptable.
+      stability: development
+    - id: resource_exhausted
+      value: resource_exhausted
+      brief: A rate, concurrency, memory, queue, or capacity limit refused the operation.
       stability: development
     - id: response_decode
       value: response_decode
@@ -846,11 +867,11 @@ attributes:
       stability: development
     - id: timeout
       value: timeout
-      brief: A consumer or broker request deadline expired.
+      brief: The operation exceeded its deadline.
       stability: development
     - id: transport
       value: transport
-      brief: Broker connectivity, name resolution, or network transport failed.
+      brief: Network connection, name resolution, or TLS transport failed.
       stability: development
     - id: transport_decoding
       value: transport_decoding
@@ -858,7 +879,7 @@ attributes:
       stability: development
     - id: unavailable
       value: unavailable
-      brief: The destination or gateway was temporarily unavailable.
+      brief: The destination or a required dependency was temporarily unavailable.
       stability: development
     - id: unconfigured_signal
       value: unconfigured_signal
@@ -1512,6 +1533,10 @@ attributes:
       value: collect
       brief: Collecting query sample failed.
       stability: development
+    - id: counter_add
+      value: counter_add
+      brief: '`counter-add`: adds to a named guest counter.'
+      stability: development
     - id: created
       value: created
       brief: A file was created.
@@ -1543,6 +1568,18 @@ attributes:
     - id: flush_successes
       value: flush_successes
       brief: A flush completed successfully.
+      stability: development
+    - id: get_config
+      value: get_config
+      brief: '`get-config`: returns the plugin configuration blob.'
+      stability: development
+    - id: get_output_info
+      value: get_output_info
+      brief: '`get-output-info`: returns connected output ports.'
+      stability: development
+    - id: log
+      value: log
+      brief: '`log`: forwards a guest log message to host telemetry.'
       stability: development
     - id: open
       value: open
@@ -1826,8 +1863,16 @@ attributes:
 - key: reason
   type:
     members:
+    - id: accepted
+      value: accepted
+      brief: The host served the call.
+      stability: development
     - id: body
       value: body
+      stability: development
+    - id: cardinality_limit
+      value: cardinality_limit
+      brief: Accepting the name would exceed the host's distinct-counter bound.
       stability: development
     - id: conversion_error
       value: conversion_error
@@ -1901,6 +1946,10 @@ attributes:
       value: mixed_batch
       brief: NACKed because the batch contained mixed destinations.
       stability: development
+    - id: name_too_long
+      value: name_too_long
+      brief: The counter name exceeded the host's maximum name length.
+      stability: development
     - id: named_route
       value: named_route
       brief: Routed to a named port.
@@ -1944,6 +1993,10 @@ attributes:
     - id: queue_full
       value: queue_full
       brief: The topic queue was full and the configured policy dropped the publish.
+      stability: development
+    - id: rate_limit
+      value: rate_limit
+      brief: The shared token-bucket rate limiter was empty.
       stability: development
     - id: retry_limit
       value: retry_limit
@@ -1994,6 +2047,10 @@ attributes:
     - id: topic_id_exhausted
       value: topic_id_exhausted
       brief: The receiver exhausted the compact topic ID space used in acknowledgement routing.
+      stability: development
+    - id: unavailable
+      value: unavailable
+      brief: Output wiring is not available in the current guest phase.
       stability: development
     - id: unknown_topic
       value: unknown_topic
