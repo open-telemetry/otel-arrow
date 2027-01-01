@@ -47,6 +47,7 @@ mod planner;
 mod project;
 mod scale_metric;
 
+pub mod df;
 pub mod partition;
 pub mod routing;
 pub mod state;
