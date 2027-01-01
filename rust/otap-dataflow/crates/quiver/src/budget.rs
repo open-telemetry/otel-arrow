@@ -32,7 +32,7 @@
 //!
 //! - WAL appends are serialized (`TokioMutex`), so WAL entries are
 //!   added one at a time.
-//! - Segment finalization is serialized (`Mutex<OpenSegment>`), so at
+//! - Segment finalization is serialized (the engine's `finalize_lock`), so at
 //!   most one segment is written to disk at a time.
 //! - Individual WAL entries are typically a few KB -- far smaller than
 //!   `segment_target_size` -- so the transient overshoot from racing

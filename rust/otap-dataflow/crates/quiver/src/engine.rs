@@ -138,6 +138,9 @@ pub struct QuiverEngine {
     wal_writer: TokioMutex<WalWriter>,
     /// Current open segment accumulator.
     open_segment: Mutex<OpenSegment>,
+    /// Keep a second finalizer from publishing a newer WAL cursor before
+    /// the first has registered its segment. Ingest can fill the next segment.
+    finalize_lock: TokioMutex<()>,
     /// Cursor representing all entries in the current open segment.
     /// Updated after each WAL append, used to advance WAL after finalization.
     segment_cursor: Mutex<WalConsumerCursor>,
@@ -514,6 +517,7 @@ impl QuiverEngine {
             metrics: PersistenceMetrics::new(),
             wal_writer: TokioMutex::new(wal_writer),
             open_segment: Mutex::new(open_segment),
+            finalize_lock: TokioMutex::new(()),
             segment_cursor: Mutex::new(WalConsumerCursor::default()),
             next_segment_seq: AtomicU64::new(next_segment_seq),
             cumulative_wal_bytes: AtomicU64::new(0),
@@ -733,7 +737,7 @@ impl QuiverEngine {
     ///
     /// - WAL appends are serialized (`TokioMutex`), so entries are added
     ///   one at a time.
-    /// - Finalization is serialized (`Mutex<OpenSegment>`), so at most one
+    /// - Finalization is serialized (`finalize_lock`), so at most one
     ///   segment writes to disk at a time.
     /// - The `hard_cap - soft_cap = segment_target_size` headroom absorbs
     ///   the overshoot from racing callers, since individual WAL entries
@@ -749,7 +753,7 @@ impl QuiverEngine {
     /// - The disk budget is over the soft cap (`StorageAtCapacity`)
     /// - WAL append fails
     /// - Segment finalization fails
-    pub async fn ingest<B: RecordBundle>(&self, bundle: &B) -> Result<()> {
+    pub async fn ingest<B: RecordBundle>(self: &Arc<Self>, bundle: &B) -> Result<()> {
         self.metrics.record_ingest_attempt();
 
         // Step 0: Check budget watermark before doing any work.
@@ -815,7 +819,7 @@ impl QuiverEngine {
     /// persistence and purge.
     #[inline]
     async fn append_to_segment_and_maybe_finalize<B: RecordBundle>(
-        &self,
+        self: &Arc<Self>,
         bundle: &B,
         cursor: Option<WalConsumerCursor>,
     ) -> Result<()> {
@@ -870,7 +874,7 @@ impl QuiverEngine {
     /// The number of WAL entries replayed.
     #[must_use = "the replay count indicates recovery status and should be logged"]
     async fn replay_wal(
-        &self,
+        self: &Arc<Self>,
         wal_item_counter: Option<&WalItemCounter>,
         wal_byte_counter: Option<&WalByteCounter>,
     ) -> Result<usize> {
@@ -1217,7 +1221,7 @@ impl QuiverEngine {
     /// This allows the engine to handle large segment sizes that exceed the
     /// WAL capacity without requiring caller intervention.
     async fn append_to_wal_with_capacity_handling<B: RecordBundle>(
-        &self,
+        self: &Arc<Self>,
         bundle: &B,
     ) -> Result<crate::wal::WalOffset> {
         // First attempt
@@ -1253,6 +1257,11 @@ impl QuiverEngine {
     /// ensure all ingested data is durable and visible to subscribers without
     /// shutting down.
     ///
+    /// Waits for earlier finalizations even when the open segment is empty.
+    /// Dropping the caller's future does not cancel an in-flight finalization;
+    /// its worker continues while the runtime is active. I/O failures are
+    /// logged even if the caller no longer awaits the result.
+    ///
     /// Note: Normally segments are finalized automatically based on size and
     /// time thresholds. This method is primarily useful for testing or when
     /// you need immediate durability guarantees.
@@ -1260,7 +1269,7 @@ impl QuiverEngine {
     /// # Errors
     ///
     /// Returns an error if segment finalization fails.
-    pub async fn flush(&self) -> Result<()> {
+    pub async fn flush(self: &Arc<Self>) -> Result<()> {
         self.finalize_segment_impl().await
     }
 
@@ -1276,7 +1285,7 @@ impl QuiverEngine {
     /// # Errors
     ///
     /// Returns an error if segment finalization fails.
-    pub async fn shutdown(&self) -> Result<()> {
+    pub async fn shutdown(self: &Arc<Self>) -> Result<()> {
         let result = self.finalize_segment_impl().await;
         if let Err(ref e) = result {
             if self.config.durability == DurabilityMode::Wal {
@@ -1312,18 +1321,44 @@ impl QuiverEngine {
     /// recorded via `budget.add()`. The `soft_cap` (= `hard_cap - segment_size`)
     /// guarantees that even if `used` was at the soft cap before finalization,
     /// the resulting `used` won't exceed `hard_cap`.
-    async fn finalize_segment_impl(&self) -> Result<()> {
-        // Check if there's anything to finalize
+    async fn finalize_segment_impl(self: &Arc<Self>) -> Result<()> {
+        self.finalize_with(|| {}, async {}).await
+    }
+
+    // Call-scoped hooks let tests coordinate finalization without engine fields.
+    async fn finalize_with(
+        self: &Arc<Self>,
+        before_lock: impl FnOnce() + Send + 'static,
+        after_write: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        if let Ok(_idle) = self.finalize_lock.try_lock()
+            && self.open_segment.lock().is_empty()
         {
-            let segment_guard = self.open_segment.lock();
+            return Ok(());
+        }
+        let engine = Arc::clone(self);
+        // This detached task owns the lock through publication because segment
+        // writes on Tokio's blocking pool continue if their caller is canceled.
+        // Tokio may migrate this small async coordinator between runtime workers.
+        let finalize_task = tokio::spawn(async move {
+            before_lock();
+            let _finalizing = engine.finalize_lock.lock().await;
+            engine.finalize_segment_locked(after_write).await
+        });
+
+        match finalize_task.await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => Err(QuiverError::cancelled("finalization worker was cancelled")),
+        }
+    }
+
+    async fn finalize_segment_locked(&self, after_write: impl Future<Output = ()>) -> Result<()> {
+        let (segment, cursor) = {
+            let mut segment_guard = self.open_segment.lock();
             if segment_guard.is_empty() {
                 return Ok(());
             }
-        }
-
-        // Swap out the segment and cursor
-        let (segment, cursor) = {
-            let mut segment_guard = self.open_segment.lock();
             let mut cursor_guard = self.segment_cursor.lock();
             let fresh =
                 OpenSegment::new().with_max_dict_key_width(self.config.segment.max_dict_key_width);
@@ -1331,11 +1366,6 @@ impl QuiverEngine {
             let cursor = std::mem::take(&mut *cursor_guard);
             (segment, cursor)
         };
-
-        // Double-check segment isn't empty (race condition guard)
-        if segment.is_empty() {
-            return Ok(());
-        }
 
         // Assign a segment sequence number
         let seq = SegmentSeq::new(self.next_segment_seq.fetch_add(1, Ordering::SeqCst));
@@ -1407,7 +1437,8 @@ impl QuiverEngine {
         self.budget.add(bytes_written);
 
         // Step 5: Advance WAL cursor now that segment is durable
-        {
+        after_write.await;
+        let persisted = {
             let mut wal_writer = self.wal_writer.lock().await;
             wal_writer.persist_cursor(&cursor).await.map_err(|e| {
                 otel_error!(
@@ -1418,15 +1449,17 @@ impl QuiverEngine {
                     message = "WAL replay may produce duplicates on restart",
                 );
                 e
-            })?;
-        }
+            })
+        };
 
         // Step 6: Register segment with store (triggers subscriber notification).
+        // An error from persist_cursor must not hide a durable segment from subscribers.
+        // WAL replay may duplicate it, but later finalizations cannot skip it.
         // Budget was already recorded above, so register_segment will skip
         // duplicate accounting (the file size was already added).
         let _ = self.segment_store.register_new_segment(seq);
 
-        Ok(())
+        persisted.map_err(Into::into)
     }
 
     // -------------------------------------------------------------------------
@@ -4340,6 +4373,261 @@ mod tests {
             engine.flush().await.expect("flush");
         }
         engine
+    }
+
+    /// Scenario: Flush B starts after segment A is synced but before A's WAL cursor is saved.
+    /// Guarantees: Flush B waits for A to finalize, then both flushes succeed and both segments are delivered.
+    #[tokio::test]
+    async fn later_flush_waits_for_earlier_finalization() {
+        let dir = tempdir().expect("tempdir");
+        let engine = setup_engine_with_data(dir.path(), 0).await;
+
+        let subscriber = SubscriberId::new("reader").expect("valid id");
+        engine
+            .register_subscriber(subscriber.clone())
+            .expect("register");
+        engine.activate_subscriber(&subscriber).expect("activate");
+
+        engine.ingest(&DummyBundle::new()).await.expect("ingest A");
+
+        let (flush_a, release) = pause_after_segment_write(&engine).await;
+
+        engine.ingest(&DummyBundle::new()).await.expect("ingest B");
+        let flush_b = start_competing_flush(&engine).await;
+        assert!(
+            !engine.open_segment.lock().is_empty(),
+            "flush B must not take segment B before segment A is finalized"
+        );
+
+        release.send(()).expect("release segment A finalization");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            flush_a
+                .await
+                .expect("flush A task")
+                .expect("flush segment A");
+            flush_b
+                .await
+                .expect("flush B task")
+                .expect("flush segment B");
+        })
+        .await
+        .expect("both flushes must make progress");
+
+        for _ in 0..2 {
+            engine
+                .poll_next_bundle(&subscriber)
+                .expect("poll")
+                .expect("bundle available")
+                .ack();
+        }
+        let remaining = engine.poll_next_bundle(&subscriber).expect("poll");
+        assert!(remaining.is_none());
+    }
+
+    /// Scenario: Flush A's caller is canceled after segment A is synced but before its WAL cursor is saved, then flush B starts.
+    /// Guarantees: The owned finalization of A completes before flush B can advance the WAL cursor.
+    #[tokio::test]
+    async fn canceled_flush_keeps_finalization_ordered() {
+        let dir = tempdir().expect("tempdir");
+        let engine = setup_engine_with_data(dir.path(), 0).await;
+
+        let subscriber = SubscriberId::new("reader").expect("valid id");
+        engine
+            .register_subscriber(subscriber.clone())
+            .expect("register");
+        engine.activate_subscriber(&subscriber).expect("activate");
+
+        engine.ingest(&DummyBundle::new()).await.expect("ingest A");
+
+        let (flush_a, release) = pause_after_segment_write(&engine).await;
+        flush_a.abort();
+        assert!(
+            flush_a
+                .await
+                .expect_err("flush A caller is canceled")
+                .is_cancelled()
+        );
+
+        engine.ingest(&DummyBundle::new()).await.expect("ingest B");
+        let flush_b = start_competing_flush(&engine).await;
+        assert!(
+            !engine.open_segment.lock().is_empty(),
+            "flush B must not take segment B before segment A is finalized"
+        );
+
+        release.send(()).expect("release segment A finalization");
+        tokio::time::timeout(Duration::from_secs(30), flush_b)
+            .await
+            .expect("flush B must make progress")
+            .expect("flush B task")
+            .expect("flush segment B");
+
+        for _ in 0..2 {
+            engine
+                .poll_next_bundle(&subscriber)
+                .expect("poll")
+                .expect("bundle available")
+                .ack();
+        }
+        let remaining = engine.poll_next_bundle(&subscriber).expect("poll");
+        assert!(remaining.is_none());
+    }
+
+    /// Scenario: A flush caller is canceled with its segment synced but unpublished and no new segment open.
+    /// Guarantees: Both flush and shutdown wait for that publication in WAL and segment-only modes.
+    #[tokio::test]
+    async fn empty_flush_and_shutdown_wait_for_canceled_finalization() {
+        use std::task::{Context, Waker};
+
+        for durability in [DurabilityMode::Wal, DurabilityMode::SegmentOnly] {
+            let dir = tempdir().expect("tempdir");
+            let config = QuiverConfig::builder()
+                .data_dir(dir.path())
+                .durability(durability)
+                .build()
+                .expect("config");
+            let engine = QuiverEngine::open(config, test_budget())
+                .await
+                .expect("engine");
+            let subscriber = SubscriberId::new("reader").expect("valid id");
+            engine
+                .register_subscriber(subscriber.clone())
+                .expect("register");
+            engine.activate_subscriber(&subscriber).expect("activate");
+            engine.ingest(&DummyBundle::new()).await.expect("ingest A");
+
+            let (caller, release) = pause_after_segment_write(&engine).await;
+            caller.abort();
+            assert!(caller.await.expect_err("caller canceled").is_cancelled());
+            assert!(engine.open_segment.lock().is_empty());
+
+            let mut flush = std::pin::pin!(engine.flush());
+            let mut shutdown = std::pin::pin!(engine.shutdown());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                flush.as_mut().poll(&mut cx).is_pending(),
+                "empty flush must wait for pending publication"
+            );
+            assert!(
+                shutdown.as_mut().poll(&mut cx).is_pending(),
+                "shutdown must wait for pending publication"
+            );
+
+            release.send(()).expect("release segment A finalization");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                flush.await.expect("flush pending segment");
+                engine
+                    .poll_next_bundle(&subscriber)
+                    .expect("poll")
+                    .expect("segment is published when flush returns")
+                    .ack();
+                shutdown.await.expect("shutdown");
+            })
+            .await
+            .expect("flush and shutdown must make progress");
+            assert!(
+                engine
+                    .poll_next_bundle(&subscriber)
+                    .expect("poll")
+                    .is_none()
+            );
+        }
+    }
+
+    /// Scenario: Saving a segment's WAL cursor fails, then a later segment finalizes successfully.
+    /// Guarantees: The first flush reports the I/O error without hiding its durable segment, and both segments remain deliverable.
+    #[tokio::test]
+    async fn cursor_save_failure_keeps_durable_segment_available() {
+        let dir = tempdir().expect("tempdir");
+        let engine = setup_engine_with_data(dir.path(), 0).await;
+        let subscriber = SubscriberId::new("reader").expect("valid id");
+        engine
+            .register_subscriber(subscriber.clone())
+            .expect("register");
+        engine.activate_subscriber(&subscriber).expect("activate");
+        engine.ingest(&DummyBundle::new()).await.expect("ingest A");
+
+        let cursor_path = CursorSidecar::path_for(&wal_path(&engine.config));
+        fs::create_dir(&cursor_path).expect("block cursor replacement");
+        let error = engine.flush().await.expect_err("cursor save must fail");
+        assert!(matches!(
+            error,
+            QuiverError::Wal {
+                source: crate::wal::WalError::Io(_),
+            }
+        ));
+        let first = engine
+            .poll_next_bundle(&subscriber)
+            .expect("poll")
+            .expect("segment A remains available after cursor error");
+        let first_seq = first.bundle_ref().segment_seq;
+        first.ack();
+
+        fs::remove_dir(&cursor_path).expect("unblock cursor replacement");
+        engine.ingest(&DummyBundle::new()).await.expect("ingest B");
+        engine.flush().await.expect("flush segment B");
+        assert!(
+            CursorSidecar::read_from_sync(&cursor_path)
+                .expect("saved cursor")
+                .wal_position
+                > 0
+        );
+        let second = engine
+            .poll_next_bundle(&subscriber)
+            .expect("poll")
+            .expect("segment B available");
+        assert!(first_seq < second.bundle_ref().segment_seq);
+        second.ack();
+        assert!(
+            engine
+                .poll_next_bundle(&subscriber)
+                .expect("poll")
+                .is_none()
+        );
+    }
+
+    async fn pause_after_segment_write(
+        engine: &Arc<QuiverEngine>,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (written, wait_written) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = tokio::sync::oneshot::channel();
+        let engine = Arc::clone(engine);
+        let flush = tokio::spawn(async move {
+            engine
+                .finalize_with(|| {}, async move {
+                    written.send(()).expect("signal segment A written");
+                    wait_release.await.expect("release segment A finalization");
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(30), wait_written)
+            .await
+            .expect("segment A write must finish")
+            .expect("segment A write signal");
+        (flush, release)
+    }
+
+    async fn start_competing_flush(
+        engine: &Arc<QuiverEngine>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let (attempted, wait_attempted) = tokio::sync::oneshot::channel();
+        let engine = Arc::clone(engine);
+        let flush = tokio::spawn(async move {
+            engine
+                .finalize_with(
+                    || attempted.send(()).expect("signal flush B lock attempt"),
+                    async {},
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(30), wait_attempted)
+            .await
+            .expect("flush B must reach the finalization lock")
+            .expect("flush B lock attempt signal");
+        flush
     }
 
     #[tokio::test]
