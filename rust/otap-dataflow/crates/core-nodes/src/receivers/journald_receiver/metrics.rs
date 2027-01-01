@@ -51,7 +51,7 @@ pub struct JournaldAcknowledgmentMetrics {
     /// Number of downstream responses.
     #[metric(unit = "{response}")]
     pub responses: Counter<u64>,
-    /// Number of rewinds triggered by NACKs.
+    /// Number of retained-batch replays requested by NACKs.
     #[metric(unit = "{rewind}")]
     pub rewinds: Counter<u64>,
 }
@@ -68,13 +68,15 @@ pub struct JournaldCheckpointMetrics {
     pub commits: Counter<u64>,
 }
 
-/// Error types for journald source read failures.
+/// Error types for journald source read failures and recoverable gaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AttributeEnum)]
 pub enum SourceErrorType {
     /// Permission denied.
     Permission,
     /// Corrupt journal.
     CorruptJournal,
+    /// Checkpoint cursor no longer retained in the journal.
+    CheckpointCursorLost,
     /// I/O failure.
     IoFailure,
     /// Other read failures.
@@ -97,7 +99,7 @@ pub struct SourceErrorAttributes {
 )]
 #[derive(Debug, Default, Clone)]
 pub struct JournaldSourceErrorMetrics {
-    /// Number of source read failures.
+    /// Number of source read failures and lost checkpoint cursors.
     #[metric(unit = "{event}")]
     pub events: Counter<u64>,
 }

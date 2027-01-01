@@ -64,9 +64,24 @@ pub enum StartAt {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnNack {
-    /// Rewind to the last committed cursor and replay (default).
+    /// Replay the retained batch without reopening the journal (default).
     #[default]
     Rewind,
+    /// Fail the receiver source.
+    Fail,
+}
+
+/// Behavior when a saved checkpoint cursor is no longer in the journal.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnMissingCursor {
+    /// Resume at the closest following matching entry.
+    #[default]
+    Next,
+    /// Resume at the oldest matching entry still retained.
+    Oldest,
+    /// Skip retained entries and follow new entries.
+    End,
     /// Fail the receiver source.
     Fail,
 }
@@ -164,6 +179,9 @@ pub struct CheckpointConfig {
     /// Behavior on Nack.
     #[serde(default)]
     pub on_nack: OnNack,
+    /// Behavior when the saved cursor is no longer retained.
+    #[serde(default)]
+    pub on_missing_cursor: OnMissingCursor,
     /// Maximum consecutive checkpoint commit failures before failing the source.
     #[serde(default = "CheckpointConfig::default_max_consecutive_failures")]
     pub max_consecutive_failures: u32,
@@ -187,6 +205,7 @@ impl Default for CheckpointConfig {
             directory: Self::default_directory(),
             max_in_flight_batches: Self::default_max_in_flight_batches(),
             on_nack: OnNack::default(),
+            on_missing_cursor: OnMissingCursor::default(),
             max_consecutive_failures: Self::default_max_consecutive_failures(),
         }
     }
@@ -672,6 +691,47 @@ mod tests {
 
     fn base() -> Config {
         Config::default()
+    }
+
+    /// Scenario: A checkpoint config omits the missing-cursor policy or sets it explicitly.
+    /// Guarantees: Omission defaults to next, all policies reach runtime, and unknown policies are rejected.
+    #[test]
+    fn checkpoint_missing_cursor_policy_deserializes() {
+        for (value, expected) in [
+            (serde_json::json!({}), OnMissingCursor::Next),
+            (
+                serde_json::json!({"on_missing_cursor": "next"}),
+                OnMissingCursor::Next,
+            ),
+            (
+                serde_json::json!({"on_missing_cursor": "oldest"}),
+                OnMissingCursor::Oldest,
+            ),
+            (
+                serde_json::json!({"on_missing_cursor": "end"}),
+                OnMissingCursor::End,
+            ),
+            (
+                serde_json::json!({"on_missing_cursor": "fail"}),
+                OnMissingCursor::Fail,
+            ),
+        ] {
+            let config: Config =
+                serde_json::from_value(serde_json::json!({"checkpoint": value})).unwrap();
+            assert_eq!(
+                RuntimeConfig::try_from(config)
+                    .unwrap()
+                    .checkpoint
+                    .on_missing_cursor,
+                expected
+            );
+        }
+        assert!(
+            serde_json::from_value::<Config>(serde_json::json!({
+                "checkpoint": {"on_missing_cursor": "unknown"}
+            }))
+            .is_err()
+        );
     }
 
     #[test]
