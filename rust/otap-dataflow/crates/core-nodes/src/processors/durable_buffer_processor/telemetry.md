@@ -31,7 +31,7 @@ All events are emitted from
 
 | Event name | Level | Description |
 | --- | --- | --- |
-| `durable_buffer.engine.init` | `info` | Engine initialization started for this core instance; reports data path, size cap, retention policy, `max_segment_open_duration`, and `max_age`. |
+| `durable_buffer.engine.init` | `info` | Engine initialization started for this core instance; reports data path, size cap, retention policy, `max_segment_open_duration`, `wal_flush_interval`, and `max_age`. |
 | `durable_buffer.engine.ready` | `info` | Engine and subscriber successfully initialized and ready to process data. |
 | `durable_buffer.engine.unavailable` | `error` | Engine not available when attempting to ingest data (e.g. initialization failure); upstream is NACKed. |
 | `durable_buffer.timer.started` | `debug` | Periodic poll timer started on first message processed. |
