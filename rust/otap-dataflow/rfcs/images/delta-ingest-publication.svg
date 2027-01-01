@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 449" width="920" height="449" role="img" aria-labelledby="title desc">
+  <title id="title">When one OTAP output group becomes visible</title>
+  <desc id="desc">The exporter stages immutable Parquet files for related OTAP payloads. The Delta provider commits the payload tables and publishes one manifest entry referencing their exact files and versions. Only then does the integrator output reader receive a durable receipt and an independent query reader see the complete group.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#28596a" d="M0 0 10 5 0 10z"/></marker>
+    <style>
+      text {font-family:Arial,Helvetica,sans-serif;fill:#193542}
+      .k {font-size:12px;font-weight:bold;letter-spacing:1.3px}
+      .h {font-size:30px;font-weight:bold}
+      .b {font-size:19px;font-weight:bold}
+      .s {font-size:15px}
+      .line {fill:none;stroke:#28596a;stroke-width:2.4;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="920" height="449" rx="12" fill="#fafcfb"/>
+  <text class="k" x="28" y="31">03 / TRANSACTIONAL PUBLICATION</text>
+  <text class="h" x="28" y="67">One OTAP group, one publication receipt</text>
+  <text class="s" x="28" y="97">Example: one requests window contains a metric descriptor, number points and point attributes.</text>
+
+  <rect x="306" y="124" width="586" height="188" rx="12" fill="#fff8e9" stroke="#b59047"/>
+  <text class="k" x="324" y="149">CLOUD OBJECT STORAGE / DELTA TABLES</text>
+  <rect x="28" y="168" width="235" height="120" rx="10" fill="#e8f4f3" stroke="#639c9e"/>
+  <text class="k" x="44" y="193">PARQUET EXPORTER</text>
+  <text class="b" x="44" y="221">Close immutable files</text>
+  <text class="s" x="44" y="247">The Delta extension gets</text>
+  <text class="s" x="44" y="268">the intent and file metadata.</text>
+
+  <path class="line" d="M263 227h55"/>
+  <rect x="324" y="168" width="238" height="120" rx="10" fill="#fff" stroke="#b59047"/>
+  <text class="k" x="339" y="193">PAYLOAD COMMITS</text>
+  <text class="s" x="339" y="220">Metric descriptors</text><text class="s" x="546" y="220" text-anchor="end">v12</text>
+  <text class="s" x="339" y="244">Number points</text><text class="s" x="546" y="244" text-anchor="end">v27</text>
+  <text class="s" x="339" y="268">Point attributes</text><text class="s" x="546" y="268" text-anchor="end">v8</text>
+  <path class="line" d="M562 227h53"/>
+  <rect x="622" y="168" width="251" height="120" rx="10" fill="#fff4dc" stroke="#967137" stroke-width="2"/>
+  <text class="k" x="638" y="193">MANIFEST COMMIT</text>
+  <text class="b" x="638" y="221">M:42 makes it visible</text>
+  <text class="s" x="638" y="247">Exact files, table versions,</text>
+  <text class="s" x="638" y="268">source cut and coverage.</text>
+
+  <path class="line" d="M748 288v45H239v17"/>
+  <path class="line" d="M694 333v17"/>
+  <rect x="28" y="356" width="418" height="69" rx="10" fill="#fff" stroke="#639c9e"/>
+  <text class="k" x="44" y="379">OUTPUT READER / RECEIPT</text>
+  <text class="s" x="44" y="404">Retire covered output once all its fragments commit.</text>
+  <rect x="474" y="356" width="418" height="69" rx="10" fill="#fff" stroke="#639c9e"/>
+  <text class="k" x="490" y="379">QUERY READER / PINNED SNAPSHOT</text>
+  <text class="s" x="490" y="404">Pin M:42 and read the entire group from its references.</text>
+</svg>

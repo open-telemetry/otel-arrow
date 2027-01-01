@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 512" width="920" height="512" role="img" aria-labelledby="title desc">
+  <title id="title">From a mixed metrics batch to a Delta publication</title>
+  <desc id="desc">A peer-operated Dicer Assigner extension supplies a committed map to routers. For tenant acme, requests goes to the first core and errors to the second. Each core journals input and runs a metrics integrator. Its aligned output can be published locally or forwarded one hop to a peer for Parquet and Delta publication in cloud storage.</desc>
+  <defs>
+    <marker id="data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#28596a" d="M0 0 10 5 0 10z"/></marker>
+    <marker id="control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#715482" d="M0 0 10 5 0 10z"/></marker>
+    <style>
+      text {font-family:Arial,Helvetica,sans-serif;fill:#193542}
+      .k {font-size:12px;font-weight:bold;letter-spacing:1.3px}
+      .h {font-size:30px;font-weight:bold}
+      .b {font-size:19px;font-weight:bold}
+      .s {font-size:15px}
+      .line {fill:none;stroke:#28596a;stroke-width:2.4}
+      .hint {fill:none;stroke:#715482;stroke-width:2;stroke-dasharray:5 4}
+    </style>
+  </defs>
+  <rect width="920" height="512" rx="12" fill="#fafcfb"/>
+  <text class="k" x="28" y="31">01 / SYSTEM OVERVIEW</text>
+  <text class="h" x="28" y="67">Follow one batch through the write path</text>
+
+  <rect x="28" y="92" width="864" height="68" rx="10" fill="#f1ebf6" stroke="#a48aad"/>
+  <text class="k" x="44" y="116">CONTROL PLANE / SHARED ACROSS CORES</text>
+  <text class="b" x="44" y="144">Dicer Assigner extension</text>
+  <path d="M378 106v40" stroke="#c6b7cf"/>
+  <text class="s" x="398" y="119">Peers report load through their Slicelets.</text>
+  <text class="s" x="398" y="143">Routers use the committed slice map to select a destination.</text>
+
+  <path class="hint" marker-end="url(#control)" d="M138 160v65"/>
+  <path class="hint" marker-end="url(#control)" d="M783 160v65"/>
+  <rect x="28" y="230" width="224" height="114" rx="10" fill="#e8f4f3" stroke="#639c9e"/>
+  <text class="k" x="42" y="252">INGRESS / TENANT ACME</text>
+  <text class="b" x="42" y="279">Partition by name</text>
+  <text class="s" x="42" y="304">Split the mixed OTAP batch;</text>
+  <text class="s" x="42" y="326">dispatch to the owner slot.</text>
+
+  <path class="line" d="M252 286h30m0-57v115"/>
+  <path class="line" marker-end="url(#data)" d="M282 229h32"/>
+  <path class="line" marker-end="url(#data)" d="M282 344h32"/>
+  <rect x="320" y="182" width="282" height="94" rx="10" fill="#fff" stroke="#639c9e"/>
+  <text class="k" x="336" y="205">CORE 0 / INPUT SLICE 0-127</text>
+  <text class="b" x="336" y="232">requests</text>
+  <text class="s" x="336" y="258">Quiver journal &#8594; metrics integrator</text>
+  <rect x="320" y="297" width="282" height="94" rx="10" fill="#fff" stroke="#639c9e"/>
+  <text class="k" x="336" y="320">CORE 1 / INPUT SLICE 128-255</text>
+  <text class="b" x="336" y="347">errors</text>
+  <text class="s" x="336" y="373">Quiver journal &#8594; metrics integrator</text>
+  <path class="line" d="M602 229h35v115h-35"/>
+  <path class="line" marker-end="url(#data)" d="M637 286h34"/>
+  <rect x="677" y="230" width="215" height="114" rx="10" fill="#e8f4f3" stroke="#639c9e"/>
+  <text class="k" x="691" y="252">OUTPUT / DICER CLERK</text>
+  <text class="b" x="691" y="279">Route aligned OTAP</text>
+  <text class="s" x="691" y="304">Use the local publisher</text>
+  <text class="s" x="691" y="326">or send one hop to a peer.</text>
+
+  <path class="line" marker-end="url(#data)" d="M784 344v73"/>
+  <rect x="611" y="423" width="281" height="65" rx="10" fill="#fff4dc" stroke="#b59047"/>
+  <text class="k" x="627" y="445">SELECTED PUBLISHER</text>
+  <text class="b" x="627" y="472">Parquet + Delta committer</text>
+  <path class="line" marker-end="url(#data)" d="M611 455H503"/>
+  <rect x="28" y="423" width="469" height="65" rx="10" fill="#fff4dc" stroke="#b59047"/>
+  <text class="k" x="44" y="445">CLOUD OBJECT STORAGE</text>
+  <text class="b" x="44" y="472">Immutable OTAP files and a Delta manifest</text>
+</svg>
