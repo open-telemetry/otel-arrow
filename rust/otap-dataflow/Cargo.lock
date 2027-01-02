@@ -12976,7 +12976,7 @@ dependencies = [
 [[package]]
 name = "weaver_common"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=a835b519da9789a52da920e3cb6a3391859c44df#a835b519da9789a52da920e3cb6a3391859c44df"
 dependencies = [
  "flate2",
  "gix",
@@ -12999,7 +12999,7 @@ dependencies = [
 [[package]]
 name = "weaver_forge"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=a835b519da9789a52da920e3cb6a3391859c44df#a835b519da9789a52da920e3cb6a3391859c44df"
 dependencies = [
  "convert_case 0.12.0",
  "globset",
@@ -13032,7 +13032,7 @@ dependencies = [
 [[package]]
 name = "weaver_resolved_schema"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=a835b519da9789a52da920e3cb6a3391859c44df#a835b519da9789a52da920e3cb6a3391859c44df"
 dependencies = [
  "log",
  "schemars 1.2.3",
@@ -13046,7 +13046,7 @@ dependencies = [
 [[package]]
 name = "weaver_resolver"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=a835b519da9789a52da920e3cb6a3391859c44df#a835b519da9789a52da920e3cb6a3391859c44df"
 dependencies = [
  "globset",
  "itertools 0.15.0",
@@ -13067,7 +13067,7 @@ dependencies = [
 [[package]]
 name = "weaver_semconv"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=a835b519da9789a52da920e3cb6a3391859c44df#a835b519da9789a52da920e3cb6a3391859c44df"
 dependencies = [
  "glob",
  "globset",
@@ -13090,7 +13090,7 @@ dependencies = [
 [[package]]
 name = "weaver_version"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=a835b519da9789a52da920e3cb6a3391859c44df#a835b519da9789a52da920e3cb6a3391859c44df"
 dependencies = [
  "schemars 1.2.3",
  "semver",
