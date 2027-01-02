@@ -1,84 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798824862298,
+  "lastUpdate": 1798854279514,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Cijo Thomas",
-            "username": "cijothomas",
-            "email": "cijo.thomas@gmail.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "f80c48c28097c749fdc0f0b40a58dce4e2bf1034",
-          "message": "docs: improve logging macro guidance and event naming references (#3086)\n\nImprove the otel_* logging macro documentation to be accurate and\nconsistent across docs.\n\n- **telemetry README**: Document that event names must follow OTel Event\nnaming conventions (with link to events guide). Note that target maps to\nInstrumentationScope.name and is auto-set to crate name. Replace the\noutdated example with a real call from the codebase.\n- **events-guide**: Add that target becomes InstrumentationScope.name in\nOTLP export. Link the event naming section anchor to the semantic\nconventions guide.",
-          "timestamp": "2026-05-27T16:38:49Z",
-          "url": "https://github.com/open-telemetry/otel-arrow/commit/f80c48c28097c749fdc0f0b40a58dce4e2bf1034"
-        },
-        "date": 1779906868794,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "idle_memory_constant_overhead_mib",
-            "value": 14.93,
-            "unit": "MiB",
-            "extra": "Constant memory overhead (C in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_per_core_overhead_mib",
-            "value": 0.82,
-            "unit": "MiB",
-            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_r_squared",
-            "value": 0.999,
-            "unit": "",
-            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
-          },
-          {
-            "name": "idle_memory_1core_mib",
-            "value": 15.72,
-            "unit": "MiB",
-            "extra": "Idle memory at 1 core(s); predicted=15.7 MiB, error=0.2%"
-          },
-          {
-            "name": "idle_memory_2core_mib",
-            "value": 16.68,
-            "unit": "MiB",
-            "extra": "Idle memory at 2 core(s); predicted=16.6 MiB, error=0.7%"
-          },
-          {
-            "name": "idle_memory_4core_mib",
-            "value": 18.43,
-            "unit": "MiB",
-            "extra": "Idle memory at 4 core(s); predicted=18.2 MiB, error=1.2%"
-          },
-          {
-            "name": "idle_memory_8core_mib",
-            "value": 21.56,
-            "unit": "MiB",
-            "extra": "Idle memory at 8 core(s); predicted=21.5 MiB, error=0.2%"
-          },
-          {
-            "name": "idle_memory_16core_mib",
-            "value": 27.52,
-            "unit": "MiB",
-            "extra": "Idle memory at 16 core(s); predicted=28.1 MiB, error=2.2%"
-          },
-          {
-            "name": "idle_memory_32core_mib",
-            "value": 41.54,
-            "unit": "MiB",
-            "extra": "Idle memory at 32 core(s); predicted=41.3 MiB, error=0.6%"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -7600,6 +7524,82 @@ window.BENCHMARK_DATA = {
             "value": 42.17,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=42.0 MiB, error=0.4%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Mohit Sharma",
+            "username": "Mohitsharma-2007",
+            "email": "grnoida.mohitsharma2007@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "5cc6620a92c834a5126f921f3a06a9024a333bd2",
+          "message": "docs(attributes): use scalar values in README examples (#5305)\n\nThe attributes processor uses `LiteralValue` for `value`, which expects\na YAML scalar at runtime. The Getting Started and Configuration snippets\nstill show an object with a `string:` field, so update them to scalar\nvalues.\n\nFixes #5278\n\nDocs-only; `markdownlint-cli2` passes for the changed README.",
+          "timestamp": "2026-12-31T18:13:29Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/5cc6620a92c834a5126f921f3a06a9024a333bd2"
+        },
+        "date": 1798854278419,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.81,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.84,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9994,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 15.04,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.6 MiB, error=2.6%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.44,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.5 MiB, error=0.3%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.08,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.2 MiB, error=0.5%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.3,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.5 MiB, error=1.0%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 26.97,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.2 MiB, error=0.8%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.74,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.6 MiB, error=0.4%"
           }
         ]
       }
